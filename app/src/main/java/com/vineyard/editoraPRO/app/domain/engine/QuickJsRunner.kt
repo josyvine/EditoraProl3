@@ -9,6 +9,7 @@ import com.dokar.quickjs.binding.function
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
 import com.vineyard.editoraPRO.app.data.model.DetectedBox
 import com.vineyard.editoraPRO.app.data.model.EditPlanSegment
+import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
 import com.vineyard.editoraPRO.app.data.model.PcmAudioBuffer
 import com.vineyard.editoraPRO.app.domain.media.FrameExtractor
 import com.vineyard.editoraPRO.app.domain.media.FramePixelStats
@@ -45,6 +46,7 @@ data class TechnicalValidationResult(
 /**
  * Native JavaScript Execution Bridge powered by QuickJS (io.github.dokar3:quickjs-kt-android).
  * Hosts Canvas2D buffers, OpenGL ES 3.0 shaders, MediaPipe + EdgeSAM segmentation, and clip media frames.
+ * Automatically injects active user mask correction pins into segmentSam/segmentMediaPipe based on current frame timestamp.
  */
 class QuickJsRunner(
     private val smartSegmenter: SmartSegmenter,
@@ -86,11 +88,25 @@ class QuickJsRunner(
     private var decodeMaxEdge: Int = 1080
 
     @Volatile
+    private var activeMaskPins: List<MaskCorrectionPin> = emptyList()
+
+    @Volatile
+    private var currentRenderTSec: Float = 0f
+
+    @Volatile
     var aiGeneratedAudioBuffer: PcmAudioBuffer? = null
         private set
 
     fun setDecodeMaxEdge(maxEdge: Int) {
         decodeMaxEdge = maxEdge.coerceIn(320, 1920)
+    }
+
+    fun setActiveMaskPins(pins: List<MaskCorrectionPin>) {
+        activeMaskPins = pins.toList()
+    }
+
+    fun clearMasksOnly() {
+        smartSegmenter.clearMasksOnly()
     }
 
     fun clearVisionCaches() {
@@ -582,6 +598,8 @@ class QuickJsRunner(
     suspend fun renderFrame(width: Int, height: Int, tSec: Float, durationSec: Float): Bitmap = renderMutex.withLock {
         val w = width.coerceAtLeast(2)
         val h = height.coerceAtLeast(2)
+        currentRenderTSec = tSec
+
         val engine = withContext(jsDispatcher) {
             val q = ensureQuickJsReady()
             isRenderingFrame = true
@@ -1073,7 +1091,13 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
-            smartSegmenter.getMediaPipeMask(bmp, safeW, safeH)
+            smartSegmenter.getMediaPipeMask(
+                source = bmp,
+                outW = safeW,
+                outH = safeH,
+                pins = activeMaskPins,
+                tSec = currentRenderTSec
+            )
         } finally {
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
         }
@@ -1093,7 +1117,13 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
-            val mask = smartSegmenter.getMediaPipeMask(bmp, safeW, safeH)
+            val mask = smartSegmenter.getMediaPipeMask(
+                source = bmp,
+                outW = safeW,
+                outH = safeH,
+                pins = activeMaskPins,
+                tSec = currentRenderTSec
+            )
             val cutout = smartSegmenter.applyMaskToCutout(bmp, mask, feather, hardEdge, threshold)
             val handle = nextCutoutHandle("__seg_mp", safeW, safeH)
             c2d.putBitmapAsSurface(handle, cutout)
@@ -1115,7 +1145,14 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
-            smartSegmenter.getSamMask(bmp, safeW, safeH, promptOpts)
+            smartSegmenter.getSamMask(
+                source = bmp,
+                outW = safeW,
+                outH = safeH,
+                promptOpts = promptOpts,
+                pins = activeMaskPins,
+                tSec = currentRenderTSec
+            )
         } finally {
             if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
         }
@@ -1136,7 +1173,14 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
-            val mask = smartSegmenter.getSamMask(bmp, safeW, safeH, promptOpts)
+            val mask = smartSegmenter.getSamMask(
+                source = bmp,
+                outW = safeW,
+                outH = safeH,
+                promptOpts = promptOpts,
+                pins = activeMaskPins,
+                tSec = currentRenderTSec
+            )
             val cutout = smartSegmenter.applyMaskToCutout(bmp, mask, feather, hardEdge, threshold)
             val handle = nextCutoutHandle("__seg_sam", safeW, safeH)
             c2d.putBitmapAsSurface(handle, cutout)
