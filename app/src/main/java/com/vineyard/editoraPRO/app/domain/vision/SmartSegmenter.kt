@@ -17,6 +17,7 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenter
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import com.vineyard.editoraPRO.app.data.model.DetectedBox
+import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -52,6 +53,7 @@ data class MaskResult(
  * 5-Model Cooperative Vision Engine:
  * - Tier 1 (Fast All-People MediaPipe): deeplab_v3.tflite (class 15) + selfie_multiclass_256x256.tflite (1 - class 0) fused via max().
  * - Tier 2 (Zero-Click Detection & Promptable HD Cutout): efficientdet_lite0.tflite + edge_sam_3x_encoder.onnx + edge_sam_3x_decoder.onnx.
+ * - Interactive Mask Refiner: Bidirectional tracking + EdgeSAM point prompt injection + local color-aware circle snapping.
  */
 class SmartSegmenter(
     private val context: Context,
@@ -259,100 +261,112 @@ class SmartSegmenter(
     /**
      * Tier 1: Dual MediaPipe human segmentation (DeepLab-v3 class 15 + Selfie Multiclass inverted class 0).
      */
-    suspend fun getMediaPipeMask(source: Bitmap, outW: Int, outH: Int): MaskResult =
-        withContext(Dispatchers.Default) {
-            val w = outW.coerceAtLeast(2)
-            val h = outH.coerceAtLeast(2)
-            if (source.isRecycled || source.width <= 0 || source.height <= 0) {
-                onLog("Tier 1 MediaPipe skipped: invalid or recycled source bitmap.")
-                return@withContext MaskResult(w, h, FloatArray(w * h))
-            }
-
-            val srcHash = computeBitmapHash(source)
-            maskCache.getMediaPipeMask(srcHash, w, h)?.let { cached ->
-                return@withContext cached
-            }
-
-            ensureTier1Ready()
-            inferMutex.withLock {
-                if (source.isRecycled || source.width <= 0 || source.height <= 0) {
-                    onLog("Tier 1 MediaPipe skipped: source bitmap recycled before inference.")
-                    return@withLock MaskResult(w, h, FloatArray(w * h))
-                }
-                maskCache.getMediaPipeMask(srcHash, w, h)?.let { cached ->
-                    return@withLock cached
-                }
-
-                val startMs = SystemClock.elapsedRealtime()
-                val scaledIn = if (source.width != w || source.height != h) {
-                    createCoverBitmap(source, w, h)
-                } else {
-                    source.copy(Bitmap.Config.ARGB_8888, false)
-                        ?: return@withLock MaskResult(w, h, FloatArray(w * h))
-                }
-
-                val mpImage = BitmapImageBuilder(scaledIn).build()
-                val fused = FloatArray(w * h)
-                var anyMask = false
-
-                try {
-                    val dl = deepLabSegmenter
-                    if (dl != null) {
-                        val res = dl.segment(mpImage)
-                        val masksOpt = res.confidenceMasks()
-                        if (masksOpt.isPresent && masksOpt.get().size > 15) {
-                            val personMp = masksOpt.get()[15]
-                            val buf = ByteBufferExtractor.extract(personMp)
-                                .order(ByteOrder.nativeOrder())
-                                .asFloatBuffer()
-                            val raw = FloatArray(buf.remaining())
-                            buf.get(raw)
-                            val resized = resizeMaskBilinear(raw, personMp.width, personMp.height, w, h)
-                            for (i in fused.indices) {
-                                fused[i] = max(fused[i], resized[i].coerceIn(0f, 1f))
-                            }
-                            anyMask = true
-                        }
-                    }
-
-                    val mc = multiclassSegmenter
-                    if (mc != null) {
-                        val res = mc.segment(mpImage)
-                        val masksOpt = res.confidenceMasks()
-                        if (masksOpt.isPresent && masksOpt.get().isNotEmpty()) {
-                            val bgMp = masksOpt.get()[0]
-                            val buf = ByteBufferExtractor.extract(bgMp)
-                                .order(ByteOrder.nativeOrder())
-                                .asFloatBuffer()
-                            val raw = FloatArray(buf.remaining())
-                            buf.get(raw)
-                            val resized = resizeMaskBilinear(raw, bgMp.width, bgMp.height, w, h)
-                            for (i in fused.indices) {
-                                val fgConf = (1.0f - resized[i]).coerceIn(0f, 1f)
-                                fused[i] = max(fused[i], fgConf)
-                            }
-                            anyMask = true
-                        }
-                    }
-                } finally {
-                    mpImage.close()
-                    if (scaledIn !== source && !scaledIn.isRecycled) scaledIn.recycle()
-                }
-
-                val elapsed = SystemClock.elapsedRealtime() - startMs
-                val result = if (!anyMask) {
-                    fused.fill(0f)
-                    onLog("Tier 1 MediaPipe failed (${w}x${h}): no segmentation model loaded/active (${elapsed}ms)")
-                    MaskResult(w, h, fused)
-                } else {
-                    onLog("Tier 1 MediaPipe dual fusion (${w}x${h}) completed in ${elapsed}ms")
-                    MaskResult(w, h, fused).also {
-                        maskCache.putMediaPipeMask(srcHash, it)
-                    }
-                }
-                result
-            }
+    suspend fun getMediaPipeMask(
+        source: Bitmap,
+        outW: Int,
+        outH: Int,
+        pins: List<MaskCorrectionPin> = emptyList(),
+        tSec: Float = 0f
+    ): MaskResult = withContext(Dispatchers.Default) {
+        val w = outW.coerceAtLeast(2)
+        val h = outH.coerceAtLeast(2)
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) {
+            onLog("Tier 1 MediaPipe skipped: invalid or recycled source bitmap.")
+            return@withContext MaskResult(w, h, FloatArray(w * h))
         }
+
+        val workBmp = createCoverBitmap(source, w, h)
+        val trackedPins = if (pins.isNotEmpty()) {
+            MaskPatchTracker.resolveActivePins(pins, workBmp, null, tSec)
+        } else {
+            emptyList()
+        }
+        val pinSig = computePinsSignature(trackedPins)
+
+        val srcHash = computeBitmapHash(source)
+        maskCache.getMediaPipeMask(srcHash, w, h, pinSig)?.let { cached ->
+            if (workBmp !== source && !workBmp.isRecycled) workBmp.recycle()
+            return@withContext cached
+        }
+
+        ensureTier1Ready()
+        inferMutex.withLock {
+            if (source.isRecycled || source.width <= 0 || source.height <= 0) {
+                onLog("Tier 1 MediaPipe skipped: source bitmap recycled before inference.")
+                if (workBmp !== source && !workBmp.isRecycled) workBmp.recycle()
+                return@withLock MaskResult(w, h, FloatArray(w * h))
+            }
+            maskCache.getMediaPipeMask(srcHash, w, h, pinSig)?.let { cached ->
+                if (workBmp !== source && !workBmp.isRecycled) workBmp.recycle()
+                return@withLock cached
+            }
+
+            val startMs = SystemClock.elapsedRealtime()
+            val mpImage = BitmapImageBuilder(workBmp).build()
+            val fused = FloatArray(w * h)
+            var anyMask = false
+
+            try {
+                val dl = deepLabSegmenter
+                if (dl != null) {
+                    val res = dl.segment(mpImage)
+                    val masksOpt = res.confidenceMasks()
+                    if (masksOpt.isPresent && masksOpt.get().size > 15) {
+                        val personMp = masksOpt.get()[15]
+                        val buf = ByteBufferExtractor.extract(personMp)
+                            .order(ByteOrder.nativeOrder())
+                            .asFloatBuffer()
+                        val raw = FloatArray(buf.remaining())
+                        buf.get(raw)
+                        val resized = resizeMaskBilinear(raw, personMp.width, personMp.height, w, h)
+                        for (i in fused.indices) {
+                            fused[i] = max(fused[i], resized[i].coerceIn(0f, 1f))
+                        }
+                        anyMask = true
+                    }
+                }
+
+                val mc = multiclassSegmenter
+                if (mc != null) {
+                    val res = mc.segment(mpImage)
+                    val masksOpt = res.confidenceMasks()
+                    if (masksOpt.isPresent && masksOpt.get().isNotEmpty()) {
+                        val bgMp = masksOpt.get()[0]
+                        val buf = ByteBufferExtractor.extract(bgMp)
+                            .order(ByteOrder.nativeOrder())
+                            .asFloatBuffer()
+                        val raw = FloatArray(buf.remaining())
+                        buf.get(raw)
+                        val resized = resizeMaskBilinear(raw, bgMp.width, bgMp.height, w, h)
+                        for (i in fused.indices) {
+                            val fgConf = (1.0f - resized[i]).coerceIn(0f, 1f)
+                            fused[i] = max(fused[i], fgConf)
+                        }
+                        anyMask = true
+                    }
+                }
+            } finally {
+                mpImage.close()
+            }
+
+            val elapsed = SystemClock.elapsedRealtime() - startMs
+            var maskRes = if (!anyMask) {
+                fused.fill(0f)
+                onLog("Tier 1 MediaPipe failed (${w}x${h}): no segmentation model loaded/active (${elapsed}ms)")
+                MaskResult(w, h, fused)
+            } else {
+                onLog("Tier 1 MediaPipe dual fusion (${w}x${h}) completed in ${elapsed}ms")
+                MaskResult(w, h, fused)
+            }
+
+            if (trackedPins.isNotEmpty()) {
+                maskRes = MaskPatchTracker.applyColorAwareRefinement(maskRes, workBmp, trackedPins)
+            }
+            maskCache.putMediaPipeMask(srcHash, maskRes, pinSig)
+            if (workBmp !== source && !workBmp.isRecycled) workBmp.recycle()
+            maskRes
+        }
+    }
 
     /**
      * Tier 2 Step 1: EfficientDet-Lite0 zero-click 80-class COCO detector.
@@ -402,13 +416,15 @@ class SmartSegmenter(
     }
 
     /**
-     * Tier 2 Step 2 & 3: EdgeSAM ONNX Encoder + Decoder (aspect-agnostic & subject-agnostic).
+     * Tier 2 Step 2 & 3: EdgeSAM ONNX Encoder + Decoder (with automatic pin tracking and local refinement).
      */
     suspend fun getSamMask(
         source: Bitmap,
         outW: Int,
         outH: Int,
-        promptOpts: SamPromptOptions
+        promptOpts: SamPromptOptions,
+        pins: List<MaskCorrectionPin> = emptyList(),
+        tSec: Float = 0f
     ): MaskResult = withContext(Dispatchers.Default) {
         val w = outW.coerceAtLeast(2)
         val h = outH.coerceAtLeast(2)
@@ -422,6 +438,7 @@ class SmartSegmenter(
         val workBmp = createCoverBitmap(source, w, h)
 
         try {
+            var primaryPersonBox: DetectedBox? = null
             val resolvedPrompts = if (!hasExplicitPrompts) {
                 val detected = detectBoxes(workBmp)
                 val best = detected.maxByOrNull { det ->
@@ -435,6 +452,7 @@ class SmartSegmenter(
                     val centerWeight = (1.0f - sqrt(dx * dx + dy * dy)).coerceIn(0.25f, 1.0f)
                     det.score * sqrt(area.coerceAtLeast(0.0001f)) * centerWeight
                 }
+                primaryPersonBox = best
                 if (best != null && best.box.size >= 4) {
                     val cx = (best.box[0] + best.box[2] * 0.5f).coerceIn(0f, 1f)
                     val cy = (best.box[1] + best.box[3] * 0.5f).coerceIn(0f, 1f)
@@ -446,16 +464,38 @@ class SmartSegmenter(
                     deriveAutoPromptFromMask(workBmp)
                 }
             } else {
+                if (promptOpts.boxes.isNotEmpty() && promptOpts.boxes[0].size >= 4) {
+                    val b = promptOpts.boxes[0]
+                    primaryPersonBox = DetectedBox("person", 0.9f, b)
+                }
                 mapPromptsToCover(promptOpts, source.width, source.height, w, h)
             }
 
-            if (resolvedPrompts.boxes.isEmpty() && resolvedPrompts.points.isEmpty()) {
+            // 1. Resolve bidirectional tracked pins for current frame timestamp tSec
+            val trackedPins = if (pins.isNotEmpty()) {
+                MaskPatchTracker.resolveActivePins(pins, workBmp, primaryPersonBox, tSec)
+            } else {
+                emptyList()
+            }
+            val pinSig = computePinsSignature(trackedPins)
+
+            // 2. Inject tracked pins as explicit positive (1) or negative (0) EdgeSAM point prompts!
+            val extraPoints = trackedPins.map { tp ->
+                SamPointPrompt(tp.normX, tp.normY, if (tp.isInclude) 1 else 0)
+            }
+            val finalPrompts = if (extraPoints.isNotEmpty()) {
+                resolvedPrompts.copy(points = resolvedPrompts.points + extraPoints)
+            } else {
+                resolvedPrompts
+            }
+
+            if (finalPrompts.boxes.isEmpty() && finalPrompts.points.isEmpty()) {
                 return@withContext MaskResult(w, h, FloatArray(w * h))
             }
 
             val frameHash = computeBitmapHash(workBmp)
-            val promptSig = buildPromptSignature(resolvedPrompts)
-            maskCache.getSamMask(frameHash, w, h, promptSig)?.let { cachedMask ->
+            val promptSig = buildPromptSignature(finalPrompts)
+            maskCache.getSamMask(frameHash, w, h, promptSig, pinSig)?.let { cachedMask ->
                 return@withContext cachedMask
             }
 
@@ -464,7 +504,7 @@ class SmartSegmenter(
                     onLog("Tier 2 EdgeSAM skipped: source bitmap recycled before inference.")
                     return@withLock MaskResult(w, h, FloatArray(w * h))
                 }
-                maskCache.getSamMask(frameHash, w, h, promptSig)?.let { cachedMask ->
+                maskCache.getSamMask(frameHash, w, h, promptSig, pinSig)?.let { cachedMask ->
                     return@withLock cachedMask
                 }
 
@@ -476,7 +516,7 @@ class SmartSegmenter(
                     return@withLock MaskResult(w, h, FloatArray(w * h))
                 }
 
-                // 1. Run or reuse 1024x1024 EdgeSAM encoder embedding from multi-frame cache
+                // 3. Run or reuse 1024x1024 EdgeSAM encoder embedding from multi-frame cache
                 val embData: FloatArray
                 val embShape: LongArray
                 val cachedEmb = maskCache.getEmbedding(frameHash)
@@ -525,11 +565,11 @@ class SmartSegmenter(
                     }
                 }
 
-                // 2. Map boxes (labels 2.0 top-left, 3.0 bottom-right) & points into 1024-space
+                // 4. Map boxes (labels 2.0 top-left, 3.0 bottom-right) & points into 1024-space
                 val coordsList = mutableListOf<Float>()
                 val labelsList = mutableListOf<Float>()
 
-                for (box in resolvedPrompts.boxes) {
+                for (box in finalPrompts.boxes) {
                     if (box.size >= 4) {
                         val x0 = (box[0].coerceIn(0f, 1f)) * 1024f
                         val y0 = (box[1].coerceIn(0f, 1f)) * 1024f
@@ -539,12 +579,12 @@ class SmartSegmenter(
                         coordsList.add(x1); coordsList.add(y1); labelsList.add(3.0f)
                     }
                 }
-                for (pt in resolvedPrompts.points) {
+                for (pt in finalPrompts.points) {
                     coordsList.add(pt.x.coerceIn(0f, 1f) * 1024f)
                     coordsList.add(pt.y.coerceIn(0f, 1f) * 1024f)
                     labelsList.add(pt.label.toFloat())
                 }
-                if (resolvedPrompts.boxes.isEmpty() && resolvedPrompts.points.isNotEmpty()) {
+                if (finalPrompts.boxes.isEmpty() && finalPrompts.points.isNotEmpty()) {
                     coordsList.add(0f); coordsList.add(0f); labelsList.add(-1f)
                 }
 
@@ -609,9 +649,15 @@ class SmartSegmenter(
                         }
 
                         val resized = resizeMaskBilinear(rawMask, mw, mh, w, h)
-                        MaskResult(w, h, resized).also {
-                            maskCache.putSamMask(frameHash, promptSig, it)
+                        var maskRes = MaskResult(w, h, resized)
+
+                        // 5. Apply local color-aware circle snapping for tiny fingers/sleeves/gap slivers
+                        if (trackedPins.isNotEmpty()) {
+                            maskRes = MaskPatchTracker.applyColorAwareRefinement(maskRes, workBmp, trackedPins)
                         }
+
+                        maskCache.putSamMask(frameHash, promptSig, maskRes, pinSig)
+                        maskRes
                     }
                 } finally {
                     createdTensors.forEach { runCatching { it.close() } }
@@ -799,6 +845,19 @@ class SmartSegmenter(
         return out
     }
 
+    private fun computePinsSignature(trackedPins: List<TrackedPinState>): Int {
+        if (trackedPins.isEmpty()) return 0
+        var h = 19
+        for (p in trackedPins) {
+            h = h * 31 + p.pinId.hashCode()
+            h = h * 31 + (p.normX * 1000f).roundToInt()
+            h = h * 31 + (p.normY * 1000f).roundToInt()
+            h = h * 31 + (p.radiusNorm * 1000f).roundToInt()
+            h = h * 31 + if (p.isInclude) 1 else 0
+        }
+        return h
+    }
+
     private fun buildPromptSignature(opts: SamPromptOptions): Int {
         var h = 17
         for (box in opts.boxes) {
@@ -822,6 +881,10 @@ class SmartSegmenter(
         var h = bmp.width * 31 + bmp.height
         for (p in px) h = h * 31 + p
         return h
+    }
+
+    fun clearMasksOnly() {
+        maskCache.clearMasksOnly()
     }
 
     fun clearCaches() {
