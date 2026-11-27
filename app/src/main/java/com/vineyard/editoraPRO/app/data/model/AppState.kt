@@ -17,6 +17,11 @@ enum class ProcessStatus {
     ERROR
 }
 
+enum class MaskPinMode {
+    INCLUDE, // + Add missed fingers, toes, sleeves, sandals
+    EXCLUDE  // - Erase unwanted concrete/foliage slivers
+}
+
 data class ProcessMonitorState(
     val visible: Boolean = false,
     val status: ProcessStatus = ProcessStatus.IDLE,
@@ -103,6 +108,14 @@ data class AppState(
     val exportEtaText: String = "",
     val cachedRenderedMp4File: File? = null,
     val isFastDownloadSaving: Boolean = false,
+
+    // Interactive One-Tap Circle Mask Touch-Up State
+    val isMaskEditActive: Boolean = false,
+    val maskPinMode: MaskPinMode = MaskPinMode.INCLUDE,
+    val maskBrushRadiusNorm: Float = 0.045f,
+    val maskTrackingSpanFrames: Int = 0, // 0 = Auto Bidirectional (default), or 10, 15, 30
+    val maskCorrectionPins: List<MaskCorrectionPin> = emptyList(),
+    val isProcessingMaskPin: Boolean = false,
 
     // AI Logic Inspector
     val streamMonitorStatus: ProcessStatus = ProcessStatus.IDLE,
