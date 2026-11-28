@@ -127,7 +127,7 @@ fun Step3ExportPane(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        // Mask Edit Toolbar (+ Add / - Erase, Undo, Clear, Done)
+                        // Mask Edit Toolbar (+ Add / - Erase, Undo, Done)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -151,7 +151,7 @@ fun Step3ExportPane(
                                 text = "Undo (${state.maskCorrectionPins.size})",
                                 onClick = onUndoMaskPin,
                                 tone = EditoraButtonTone.SECONDARY,
-                                enabled = state.maskCorrectionPins.isNotEmpty(),
+                                enabled = state.maskCorrectionPins.isNotEmpty() && !state.isProcessingMaskPin,
                                 testTag = "mask_undo_btn"
                             )
                             EditoraButton(
@@ -159,6 +159,17 @@ fun Step3ExportPane(
                                 onClick = onToggleMaskEditMode,
                                 tone = EditoraButtonTone.PRIMARY,
                                 testTag = "mask_done_btn"
+                            )
+                        }
+
+                        if (state.maskCorrectionPins.isNotEmpty()) {
+                            EditoraButton(
+                                text = "Clear All (${state.maskCorrectionPins.size})",
+                                onClick = onClearMaskPins,
+                                tone = EditoraButtonTone.SECONDARY,
+                                enabled = !state.isProcessingMaskPin,
+                                testTag = "mask_clear_btn",
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
 
@@ -180,10 +191,13 @@ fun Step3ExportPane(
                             )
                         }
                         Text(
-                            text = if (state.maskPinMode == MaskPinMode.INCLUDE)
-                                "Pinch to zoom in. Tap once on any missed finger/toe to auto-track & fix."
-                            else
-                                "Pinch to zoom in. Tap once on any background concrete/foliage sliver to erase.",
+                            text = when {
+                                state.isProcessingMaskPin -> "Sampling raw video frame & applying mask fix..."
+                                state.maskPinMode == MaskPinMode.INCLUDE ->
+                                    "Pinch to zoom, scrub slider to any spot, tap once on missed finger/toe. Tap Done when finished marking."
+                                else ->
+                                    "Pinch to zoom, scrub slider to any spot, tap once on stray background sliver. Tap Done when finished marking."
+                            },
                             color = EditoraAccentCyan,
                             fontSize = 11.sp,
                             modifier = Modifier.padding(horizontal = 4.dp)
@@ -243,26 +257,49 @@ fun Step3ExportPane(
                     }
                 }
 
+                // Scrubber stays enabled inside Fix Mask mode so users can mark all timestamps in one session
                 VideoScrubber(
                     currentTimeSec = state.currentTimeSec,
                     totalDurationSec = state.totalDurationSec,
-                    enabled = state.isRenderReady && !state.isMaskEditActive && (playableFile != null || !isHeavyJobBusy),
+                    enabled = state.isRenderReady && (playableFile != null || !isHeavyJobBusy),
                     onSeek = onSeek
                 )
             }
 
-            // Fix Mask Touch-Up Button
+            // Fix Mask Touch-Up Button + Unbaked Edits Reminder Banner
             AnimatedVisibility(visible = state.isRenderReady && !state.isMaskEditActive) {
-                EditoraButton(
-                    text = if (state.maskCorrectionPins.isNotEmpty())
-                        "Fix Mask (Touch-Up Active: ${state.maskCorrectionPins.size} circle(s))"
-                    else
-                        "Fix Mask (Tap to touch up missed fingers/toes)",
-                    onClick = onToggleMaskEditMode,
-                    tone = if (state.maskCorrectionPins.isNotEmpty()) EditoraButtonTone.PRIMARY else EditoraButtonTone.SECONDARY,
-                    testTag = "fix_mask_toggle_btn",
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    EditoraButton(
+                        text = if (state.maskCorrectionPins.isNotEmpty())
+                            "Fix Mask (Touch-Up Active: ${state.maskCorrectionPins.size} circle(s))"
+                        else
+                            "Fix Mask (Tap to touch up missed fingers/toes)",
+                        onClick = onToggleMaskEditMode,
+                        tone = if (state.maskCorrectionPins.isNotEmpty()) EditoraButtonTone.PRIMARY else EditoraButtonTone.SECONDARY,
+                        enabled = !isHeavyJobBusy,
+                        testTag = "fix_mask_toggle_btn",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (state.hasUnbakedMaskEdits && !isHeavyJobBusy) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = EditoraAccentCyan.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, EditoraAccentCyan.copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = "Mask circles updated (${state.maskCorrectionPins.size} active). Mark any other spots first, then tap Build/Rebuild Smooth Preview or Export Video once at the end to bake into MP4.",
+                                color = EditoraAccentCyan,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             Row(
@@ -352,6 +389,15 @@ fun Step3ExportPane(
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else if (hasAnyCachedMp4 && !state.isExporting) {
+                        if (state.hasUnbakedMaskEdits) {
+                            EditoraButton(
+                                text = "Rebuild Smooth Preview (Bake Mask Edits)",
+                                onClick = onBuildPreviewProxy,
+                                tone = EditoraButtonTone.WARN,
+                                testTag = "rebuild_preview_proxy_button",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                         EditoraButton(
                             text = if (state.useVideoProxyPlayer) {
                                 "Player Mode: Smooth MP4 (Tap for Frame Scrub)"
