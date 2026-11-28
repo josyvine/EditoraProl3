@@ -9,12 +9,12 @@ object JsRuntimeBootstrap {
     val SCRIPT: String = """
         (function() {
           function _toHandle(obj) {
-            if (!obj) return "";
+            if (obj === null || obj === undefined || obj === "" || obj === false) return "";
             if (typeof obj === "string") return obj;
             if (obj.__handle) return obj.__handle;
             if (obj.canvas && obj.canvas.__handle) return obj.canvas.__handle;
             if (typeof obj.clipIndex === "number") return "__clip_" + obj.clipIndex;
-            if (typeof obj === "number") return "__clip_" + Math.floor(obj);
+            if (typeof obj === "number") return isNaN(obj) ? "" : ("__clip_" + Math.floor(obj));
             return "";
           }
 
