@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vineyard.editoraPRO.app.data.model.AppState
+import com.vineyard.editoraPRO.app.data.model.MaskPinMode
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccent
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
@@ -81,6 +82,11 @@ fun StudioScreen(
     onToggleUseProxyPlayer: (Boolean) -> Unit = {},
     onExoPositionChanged: (Float) -> Unit = {},
     onExoPlayingChanged: (Boolean) -> Unit = {},
+    onToggleMaskEditMode: () -> Unit = {},
+    onSetMaskPinMode: (MaskPinMode) -> Unit = {},
+    onAddMaskPin: (Float, Float) -> Unit = { _, _ -> },
+    onUndoMaskPin: () -> Unit = {},
+    onClearMaskPins: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -144,7 +150,12 @@ fun StudioScreen(
                 onCancelExport = onCancelExport,
                 onToggleUseProxyPlayer = onToggleUseProxyPlayer,
                 onExoPositionChanged = onExoPositionChanged,
-                onExoPlayingChanged = onExoPlayingChanged
+                onExoPlayingChanged = onExoPlayingChanged,
+                onToggleMaskEditMode = onToggleMaskEditMode,
+                onSetMaskPinMode = onSetMaskPinMode,
+                onAddMaskPin = onAddMaskPin,
+                onUndoMaskPin = onUndoMaskPin,
+                onClearMaskPins = onClearMaskPins
             )
         }
     }
