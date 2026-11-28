@@ -36,6 +36,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vineyard.editoraPRO.app.data.model.AppState
+import com.vineyard.editoraPRO.app.data.model.MaskPinMode
 import com.vineyard.editoraPRO.app.data.model.ProcessStatus
 import com.vineyard.editoraPRO.app.ui.components.CardStepHeader
 import com.vineyard.editoraPRO.app.ui.components.EditoraButton
@@ -43,11 +44,13 @@ import com.vineyard.editoraPRO.app.ui.components.EditoraButtonTone
 import com.vineyard.editoraPRO.app.ui.components.EditoraCard
 import com.vineyard.editoraPRO.app.ui.components.EditoraTextField
 import com.vineyard.editoraPRO.app.ui.components.ExoVideoPreview
+import com.vineyard.editoraPRO.app.ui.components.InteractiveMaskCanvas
 import com.vineyard.editoraPRO.app.ui.components.LiveProcessMonitor
 import com.vineyard.editoraPRO.app.ui.components.PillTone
 import com.vineyard.editoraPRO.app.ui.components.ShimmerProgressTrack
 import com.vineyard.editoraPRO.app.ui.components.VideoScrubber
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccent
+import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 
@@ -69,7 +72,12 @@ fun Step3ExportPane(
     onCancelExport: () -> Unit = {},
     onToggleUseProxyPlayer: (Boolean) -> Unit = {},
     onExoPositionChanged: (Float) -> Unit = {},
-    onExoPlayingChanged: (Boolean) -> Unit = {}
+    onExoPlayingChanged: (Boolean) -> Unit = {},
+    onToggleMaskEditMode: () -> Unit = {},
+    onSetMaskPinMode: (MaskPinMode) -> Unit = {},
+    onAddMaskPin: (Float, Float) -> Unit = { _, _ -> },
+    onUndoMaskPin: () -> Unit = {},
+    onClearMaskPins: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val isQaRunning = state.stage3Monitor.status == ProcessStatus.RUNNING
@@ -83,7 +91,7 @@ fun Step3ExportPane(
         else -> 240.dp
     }
 
-    val playableFile = if (state.useVideoProxyPlayer) {
+    val playableFile = if (state.useVideoProxyPlayer && !state.isMaskEditActive) {
         (state.exportedVideoFile ?: state.cachedRenderedMp4File ?: state.previewProxyFile)
             ?.takeIf { it.exists() && it.length() > 1024L }
     } else {
@@ -99,21 +107,89 @@ fun Step3ExportPane(
                 stepNumber = "3",
                 title = "AI Render Output",
                 pillText = when {
+                    state.isMaskEditActive -> "Mask Touch-Up Mode"
                     !state.isRenderReady -> "Waiting"
                     playableFile != null -> "${state.canvasWidth}x${state.canvasHeight} • Smooth MP4"
                     else -> "${state.canvasWidth}x${state.canvasHeight} Ready"
                 },
-                pillTone = if (state.isRenderReady) PillTone.READY else PillTone.NEUTRAL,
+                pillTone = if (state.isMaskEditActive) PillTone.WARN else if (state.isRenderReady) PillTone.READY else PillTone.NEUTRAL,
                 pillTag = "render_badge"
             )
 
-            // Composite Frame Canvas Stage (switches automatically to ExoPlayer when MP4 is cached!)
+            // Composite Frame Canvas Stage (Switches to InteractiveMaskCanvas when Fix Mask is active!)
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (playableFile != null) {
+                if (state.isMaskEditActive) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        // Mask Edit Toolbar (+ Add / - Erase, Undo, Clear, Done)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            EditoraButton(
+                                text = "+ Add",
+                                onClick = { onSetMaskPinMode(MaskPinMode.INCLUDE) },
+                                tone = if (state.maskPinMode == MaskPinMode.INCLUDE) EditoraButtonTone.SUCCESS else EditoraButtonTone.SECONDARY,
+                                testTag = "mask_mode_include_btn",
+                                modifier = Modifier.weight(1f)
+                            )
+                            EditoraButton(
+                                text = "- Erase",
+                                onClick = { onSetMaskPinMode(MaskPinMode.EXCLUDE) },
+                                tone = if (state.maskPinMode == MaskPinMode.EXCLUDE) EditoraButtonTone.DANGER else EditoraButtonTone.SECONDARY,
+                                testTag = "mask_mode_exclude_btn",
+                                modifier = Modifier.weight(1f)
+                            )
+                            EditoraButton(
+                                text = "Undo (${state.maskCorrectionPins.size})",
+                                onClick = onUndoMaskPin,
+                                tone = EditoraButtonTone.SECONDARY,
+                                enabled = state.maskCorrectionPins.isNotEmpty(),
+                                testTag = "mask_undo_btn"
+                            )
+                            EditoraButton(
+                                text = "Done",
+                                onClick = onToggleMaskEditMode,
+                                tone = EditoraButtonTone.PRIMARY,
+                                testTag = "mask_done_btn"
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 180.dp, max = 320.dp)
+                                .aspectRatio(ratio)
+                                .testTag("interactive_mask_stage"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            InteractiveMaskCanvas(
+                                previewBitmap = state.previewFrame,
+                                pinMode = state.maskPinMode,
+                                brushRadiusNorm = state.maskBrushRadiusNorm,
+                                activePins = state.maskCorrectionPins,
+                                currentTimeSec = state.currentTimeSec,
+                                onTapAddPin = onAddMaskPin,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Text(
+                            text = if (state.maskPinMode == MaskPinMode.INCLUDE)
+                                "Pinch to zoom in. Tap once on any missed finger/toe to auto-track & fix."
+                            else
+                                "Pinch to zoom in. Tap once on any background concrete/foliage sliver to erase.",
+                            color = EditoraAccentCyan,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
+                } else if (playableFile != null) {
                     ExoVideoPreview(
                         uri = Uri.fromFile(playableFile),
                         testTag = "render_preview_stage",
@@ -170,8 +246,22 @@ fun Step3ExportPane(
                 VideoScrubber(
                     currentTimeSec = state.currentTimeSec,
                     totalDurationSec = state.totalDurationSec,
-                    enabled = state.isRenderReady && (playableFile != null || !isHeavyJobBusy),
+                    enabled = state.isRenderReady && !state.isMaskEditActive && (playableFile != null || !isHeavyJobBusy),
                     onSeek = onSeek
+                )
+            }
+
+            // Fix Mask Touch-Up Button
+            AnimatedVisibility(visible = state.isRenderReady && !state.isMaskEditActive) {
+                EditoraButton(
+                    text = if (state.maskCorrectionPins.isNotEmpty())
+                        "Fix Mask (Touch-Up Active: ${state.maskCorrectionPins.size} circle(s))"
+                    else
+                        "Fix Mask (Tap to touch up missed fingers/toes)",
+                    onClick = onToggleMaskEditMode,
+                    tone = if (state.maskCorrectionPins.isNotEmpty()) EditoraButtonTone.PRIMARY else EditoraButtonTone.SECONDARY,
+                    testTag = "fix_mask_toggle_btn",
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
 
@@ -183,7 +273,7 @@ fun Step3ExportPane(
                     text = if (state.isPlaying) "Pause Preview" else "Play Preview",
                     onClick = onTogglePlayPause,
                     tone = EditoraButtonTone.SECONDARY,
-                    enabled = state.isRenderReady && (playableFile != null || !isHeavyJobBusy),
+                    enabled = state.isRenderReady && !state.isMaskEditActive && (playableFile != null || !isHeavyJobBusy),
                     testTag = "play_pause_button",
                     modifier = Modifier.weight(1f)
                 )
@@ -191,7 +281,7 @@ fun Step3ExportPane(
                     text = if (state.isExporting) "Exporting..." else "Export Video",
                     onClick = onExportVideo,
                     tone = EditoraButtonTone.SUCCESS,
-                    enabled = state.isRenderReady && !isHeavyJobBusy,
+                    enabled = state.isRenderReady && !state.isMaskEditActive && !isHeavyJobBusy,
                     testTag = "export_video_button",
                     modifier = Modifier.weight(1f)
                 )
@@ -206,7 +296,7 @@ fun Step3ExportPane(
             }
 
             // Smooth Playable Preview Proxy Builder / Player Switcher
-            AnimatedVisibility(visible = state.isRenderReady) {
+            AnimatedVisibility(visible = state.isRenderReady && !state.isMaskEditActive) {
                 val hasAnyCachedMp4 = (state.exportedVideoFile ?: state.cachedRenderedMp4File ?: state.previewProxyFile)
                     ?.let { it.exists() && it.length() > 1024L } == true
                 Column(
