@@ -532,7 +532,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 appendLog("Loaded reference video: ${nameMime.first} (${"%.2f".format(meta.durationSec)}s, ${meta.width}x${meta.height})")
 
-                val pcm = BeatDetector.decodeAudioFromFile(file)
+                val pcm = BeatDetector.decodeAudioFromFile(file, maxDurationSec = 300f)
                 if (pcm != null) {
                     refAudioBuffer = pcm
                     val beats = BeatDetector.detectAudioBeats(pcm)
@@ -875,7 +875,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             try {
                 val (file, nameMime) = FrameExtractor.copyUriToCache(app, uri, "audio")
-                val pcm = BeatDetector.decodeAudioFromFile(file)
+                val pcm = BeatDetector.decodeAudioFromFile(file, maxDurationSec = 300f)
                     ?: throw IllegalStateException("No playable audio track found.")
                 val beats = BeatDetector.detectAudioBeats(pcm)
                 customAudioBuffer = pcm
@@ -2192,4 +2192,5 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         services.release()
     }
 }
+
 
