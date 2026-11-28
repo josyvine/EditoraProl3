@@ -116,6 +116,7 @@ data class AppState(
     val maskTrackingSpanFrames: Int = 0, // 0 = Auto Bidirectional (default), or 10, 15, 30
     val maskCorrectionPins: List<MaskCorrectionPin> = emptyList(),
     val isProcessingMaskPin: Boolean = false,
+    val hasUnbakedMaskEdits: Boolean = false,
 
     // AI Logic Inspector
     val streamMonitorStatus: ProcessStatus = ProcessStatus.IDLE,
