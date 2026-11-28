@@ -5,7 +5,6 @@ import com.vineyard.editoraPRO.app.data.model.DetectedBox
 import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
 import com.vineyard.editoraPRO.app.data.model.MaskPinMode
 import kotlin.math.abs
-import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -27,15 +26,15 @@ data class TrackedPinState(
 
 /**
  * High-speed bidirectional motion tracker and color-aware local mask refiner.
- * - Captures anchor patch & color at t0 when user taps/draws ONE circle.
- * - Tracks the circle forward & backward across neighboring frames (< 2ms per frame).
- * - Detects auto-stop conditions (tracking lost, cut/scene jump, or mask already healed).
- * - Applies color-aware alpha snapping to preserve tiny 2-4px fingers/toes without manual rotoscoping.
+ * - Extracts resolution-independent 24x24 luminance patches (covering a fixed normalized span of image width)
+ *   so pins created at any preview/export resolution track identically across 480p proxy, 360p SAM, or 1080p export.
+ * - Uses fast region getPixels() buffers (< 0.5ms per frame).
+ * - Applies strong core + color-gated circular snapping so tiny fingers/toes fill solidly to 1.0 without spilling onto concrete/foliage.
  */
 object MaskPatchTracker {
 
     private const val PATCH_DIM = 24
-    private const val HALF_PATCH = PATCH_DIM / 2
+    private const val PATCH_NORM_SPAN = 0.065f // 6.5% of image width regardless of bitmap resolution
 
     /**
      * Captures a new [MaskCorrectionPin] on the paused frame at [timestampSec] from user screen tap.
@@ -56,26 +55,49 @@ object MaskPatchTracker {
         val px = (normX.coerceIn(0f, 1f) * (w - 1)).roundToInt()
         val py = (normY.coerceIn(0f, 1f) * (h - 1)).roundToInt()
 
-        // 1. Sample central reference RGB
-        val centerColor = if (!sourceBmp.isRecycled) sourceBmp.getPixel(px, py) else 0
-        val refR = (centerColor shr 16) and 0xFF
-        val refG = (centerColor shr 8) and 0xFF
-        val refB = centerColor and 0xFF
+        // 1. Sample 3x3 average RGB around tap center to avoid 1px compression noise
+        var sumR = 0
+        var sumG = 0
+        var sumB = 0
+        var rgbCount = 0
+        if (!sourceBmp.isRecycled) {
+            for (dy in -1..1) {
+                val sy = (py + dy).coerceIn(0, h - 1)
+                for (dx in -1..1) {
+                    val sx = (px + dx).coerceIn(0, w - 1)
+                    val c = sourceBmp.getPixel(sx, sy)
+                    sumR += (c shr 16) and 0xFF
+                    sumG += (c shr 8) and 0xFF
+                    sumB += c and 0xFF
+                    rgbCount++
+                }
+            }
+        }
+        val refR = if (rgbCount > 0) sumR / rgbCount else 0
+        val refG = if (rgbCount > 0) sumG / rgbCount else 0
+        val refB = if (rgbCount > 0) sumB / rgbCount else 0
 
-        // 2. Extract 24x24 luminance template patch
+        // 2. Extract resolution-independent 24x24 luminance template patch
         val patch = ByteArray(PATCH_DIM * PATCH_DIM)
         if (!sourceBmp.isRecycled) {
-            val startX = px - HALF_PATCH
-            val startY = py - HALF_PATCH
-            val pixels = IntArray(PATCH_DIM * PATCH_DIM)
-            val clampW = min(PATCH_DIM, w)
-            val clampH = min(PATCH_DIM, h)
+            val halfSpanPx = max(6, (w * PATCH_NORM_SPAN * 0.5f).roundToInt())
+            val rx0 = (px - halfSpanPx).coerceIn(0, w - 1)
+            val ry0 = (py - halfSpanPx).coerceIn(0, h - 1)
+            val rx1 = (px + halfSpanPx).coerceIn(rx0 + 1, w)
+            val ry1 = (py + halfSpanPx).coerceIn(ry0 + 1, h)
+            val rw = (rx1 - rx0).coerceAtLeast(1)
+            val rh = (ry1 - ry0).coerceAtLeast(1)
+            val region = IntArray(rw * rh)
+            sourceBmp.getPixels(region, 0, rw, rx0, ry0, rw, rh)
 
             for (dy in 0 until PATCH_DIM) {
-                val sy = (startY + dy).coerceIn(0, h - 1)
+                val fy = dy.toFloat() / (PATCH_DIM - 1).toFloat()
+                val sy = ((py - halfSpanPx + fy * (halfSpanPx * 2f)).roundToInt() - ry0).coerceIn(0, rh - 1)
+                val rowOff = sy * rw
                 for (dx in 0 until PATCH_DIM) {
-                    val sx = (startX + dx).coerceIn(0, w - 1)
-                    val c = sourceBmp.getPixel(sx, sy)
+                    val fx = dx.toFloat() / (PATCH_DIM - 1).toFloat()
+                    val sx = ((px - halfSpanPx + fx * (halfSpanPx * 2f)).roundToInt() - rx0).coerceIn(0, rw - 1)
+                    val c = region[rowOff + sx]
                     val lum = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
                     patch[dy * PATCH_DIM + dx] = lum.toByte()
                 }
@@ -124,8 +146,8 @@ object MaskPatchTracker {
         val active = pins.filter { it.isCandidateForTime(tSec, fps) }
         if (active.isEmpty()) return emptyList()
 
-        val w = sourceBmp.width
-        val h = sourceBmp.height
+        val w = sourceBmp.width.coerceAtLeast(1)
+        val h = sourceBmp.height.coerceAtLeast(1)
 
         return active.mapNotNull { pin ->
             val dt = tSec - pin.timestampSec
@@ -159,8 +181,8 @@ object MaskPatchTracker {
                 )
             }
 
-            // 2. Fine patch search around predicted center (±20 pixels)
-            val searchRadiusPx = 20
+            // 2. Resolution-independent local patch search (~5.5% of image width)
+            val searchRadiusPx = max(8, (w * 0.055f).roundToInt())
             val predPx = (predNormX * (w - 1)).roundToInt()
             val predPy = (predNormY * (h - 1)).roundToInt()
 
@@ -172,13 +194,13 @@ object MaskPatchTracker {
                 patchBytes = pin.patchBytes
             )
 
-            // Auto-Stop Rule B: If tracking correlation is lost (e.g., hand hidden or cut), drop cleanly
-            if (score < 0.35f) {
+            // Auto-Stop Rule B: If tracking correlation drops too low (occlusion or scene cut), stop cleanly
+            if (score < 0.42f) {
                 return@mapNotNull null
             }
 
-            val finalNormX = (bestX.toFloat() / (w - 1).toFloat()).coerceIn(0f, 1f)
-            val finalNormY = (bestY.toFloat() / (h - 1).toFloat()).coerceIn(0f, 1f)
+            val finalNormX = (bestX.toFloat() / max(1, w - 1).toFloat()).coerceIn(0f, 1f)
+            val finalNormY = (bestY.toFloat() / max(1, h - 1).toFloat()).coerceIn(0f, 1f)
 
             TrackedPinState(
                 pinId = pin.id,
@@ -195,7 +217,8 @@ object MaskPatchTracker {
 
     /**
      * Applies post-SAM local color-aware circle snapping directly onto the mask FloatArray.
-     * Guarantees tiny 2-4px fingers or toes stay 100% solid, while unwanted background slivers clear to 0.0.
+     * - Solid core plateau (0..55% of radius) drives matching finger/shoe pixels cleanly to 1.0 (+ Add)
+     *   or unwanted background pixels cleanly to 0.0 (- Erase) without spilling onto surrounding colors.
      */
     fun applyColorAwareRefinement(
         mask: MaskResult,
@@ -206,22 +229,31 @@ object MaskPatchTracker {
 
         val w = mask.width
         val h = mask.height
-        val total = w * h
         val outData = mask.data.copyOf()
 
-        val bmpW = sourceBmp.width
-        val bmpH = sourceBmp.height
+        val bmpW = sourceBmp.width.coerceAtLeast(1)
+        val bmpH = sourceBmp.height.coerceAtLeast(1)
 
         for (pin in trackedPins) {
             val cx = pin.normX * (w - 1)
             val cy = pin.normY * (h - 1)
-            val rPx = max(2f, pin.radiusNorm * w)
+            val rPx = max(3f, pin.radiusNorm * w)
             val r2 = rPx * rPx
 
             val minX = max(0, (cx - rPx).toInt())
             val maxX = min(w - 1, (cx + rPx).toInt())
             val minY = max(0, (cy - rPx).toInt())
             val maxY = min(h - 1, (cy + rPx).toInt())
+
+            // Read source region pixels once for fast color gating
+            val bMinX = ((minX.toFloat() / max(1, w - 1)) * (bmpW - 1)).toInt().coerceIn(0, bmpW - 1)
+            val bMaxX = ((maxX.toFloat() / max(1, w - 1)) * (bmpW - 1)).toInt().coerceIn(bMinX, bmpW - 1)
+            val bMinY = ((minY.toFloat() / max(1, h - 1)) * (bmpH - 1)).toInt().coerceIn(0, bmpH - 1)
+            val bMaxY = ((maxY.toFloat() / max(1, h - 1)) * (bmpH - 1)).toInt().coerceIn(bMinY, bmpH - 1)
+            val regW = (bMaxX - bMinX + 1).coerceAtLeast(1)
+            val regH = (bMaxY - bMinY + 1).coerceAtLeast(1)
+            val regionPx = IntArray(regW * regH)
+            sourceBmp.getPixels(regionPx, 0, regW, bMinX, bMinY, regW, regH)
 
             val hasRefRgb = pin.sampleRgb.size >= 3
             val refR = if (hasRefRgb) pin.sampleRgb[0].toFloat() else 0f
@@ -232,33 +264,51 @@ object MaskPatchTracker {
                 val rowOff = y * w
                 val dy = y - cy
                 val dy2 = dy * dy
-                val bmpY = ((y.toFloat() / (h - 1)) * (bmpH - 1)).roundToInt().coerceIn(0, bmpH - 1)
+                val bmpY = (((y.toFloat() / max(1, h - 1)) * (bmpH - 1)).roundToInt() - bMinY).coerceIn(0, regH - 1)
+                val bmpRowOff = bmpY * regW
 
                 for (x in minX..maxX) {
                     val dx = x - cx
                     val dist2 = dx * dx + dy2
                     if (dist2 <= r2) {
-                        val spatialWeight = 1.0f - sqrt(dist2) / rPx
-                        val idx = rowOff + x
-                        val curVal = outData[idx]
+                        val normDist = sqrt(dist2) / rPx
+                        // Solid core plateau up to 55% of radius, smooth falloff over 55%..100%
+                        val spatial = if (normDist <= 0.55f) {
+                            1.0f
+                        } else {
+                            val t = ((normDist - 0.55f) / 0.45f).coerceIn(0f, 1f)
+                            1.0f - (t * t * (3f - 2f * t))
+                        }
 
-                        var colorMatch = 1.0f
-                        if (hasRefRgb) {
-                            val bmpX = ((x.toFloat() / (w - 1)) * (bmpW - 1)).roundToInt().coerceIn(0, bmpW - 1)
-                            val px = sourceBmp.getPixel(bmpX, bmpY)
+                        val colorStrength = if (hasRefRgb) {
+                            val bmpX = (((x.toFloat() / max(1, w - 1)) * (bmpW - 1)).roundToInt() - bMinX).coerceIn(0, regW - 1)
+                            val px = regionPx[bmpRowOff + bmpX]
                             val cr = ((px shr 16) and 0xFF).toFloat()
                             val cg = ((px shr 8) and 0xFF).toFloat()
                             val cb = (px and 0xFF).toFloat()
                             val cDist = sqrt((cr - refR) * (cr - refR) + (cg - refG) * (cg - refG) + (cb - refB) * (cb - refB))
-                            // Higher weight if pixel color matches the tapped finger/shoe sample
-                            colorMatch = (1.0f - (cDist / 120.0f)).coerceIn(0.15f, 1.0f)
+                            when {
+                                cDist <= 55f -> 1.0f
+                                cDist >= 115f -> 0.0f
+                                else -> {
+                                    val ct = (cDist - 55f) / 60f
+                                    1.0f - (ct * ct * (3f - 2f * ct))
+                                }
+                            }
+                        } else {
+                            1.0f
                         }
 
-                        val blend = spatialWeight * colorMatch * pin.confidence
+                        // Small bullseye boost right at exact tapped spot so direct hits always fill/erase cleanly
+                        val bullseye = if (normDist <= 0.30f && colorStrength > 0.15f) 0.92f else 0f
+                        val strength = max(bullseye, spatial * colorStrength) * pin.confidence.coerceIn(0.65f, 1.0f)
+
+                        val idx = rowOff + x
+                        val curVal = outData[idx]
                         if (pin.isInclude) {
-                            outData[idx] = max(curVal, min(1.0f, curVal + blend * 0.95f))
+                            outData[idx] = max(curVal, strength.coerceIn(0f, 1f))
                         } else {
-                            outData[idx] = min(curVal, max(0.0f, curVal - blend * 0.95f))
+                            outData[idx] = min(curVal, (1.0f - strength).coerceIn(0f, 1f))
                         }
                     }
                 }
@@ -277,29 +327,48 @@ object MaskPatchTracker {
         searchRadius: Int,
         patchBytes: ByteArray
     ): MatchCandidate {
-        val w = sourceBmp.width
-        val h = sourceBmp.height
+        val w = sourceBmp.width.coerceAtLeast(1)
+        val h = sourceBmp.height.coerceAtLeast(1)
+        val halfSpanPx = max(6, (w * PATCH_NORM_SPAN * 0.5f).roundToInt())
 
-        var bestX = centerPx
-        var bestY = centerPy
+        val rx0 = (centerPx - searchRadius - halfSpanPx).coerceIn(0, w - 1)
+        val ry0 = (centerPy - searchRadius - halfSpanPx).coerceIn(0, h - 1)
+        val rx1 = (centerPx + searchRadius + halfSpanPx).coerceIn(rx0 + 1, w)
+        val ry1 = (centerPy + searchRadius + halfSpanPx).coerceIn(ry0 + 1, h)
+        val rw = (rx1 - rx0).coerceAtLeast(1)
+        val rh = (ry1 - ry0).coerceAtLeast(1)
+        val region = IntArray(rw * rh)
+        sourceBmp.getPixels(region, 0, rw, rx0, ry0, rw, rh)
+
+        var bestX = centerPx.coerceIn(0, w - 1)
+        var bestY = centerPy.coerceIn(0, h - 1)
         var minDiff = Float.MAX_VALUE
 
-        val step = 2 // Fast 2px stride
-        val startX = max(HALF_PATCH, centerPx - searchRadius)
-        val endX = min(w - 1 - HALF_PATCH, centerPx + searchRadius)
-        val startY = max(HALF_PATCH, centerPy - searchRadius)
-        val endY = min(h - 1 - HALF_PATCH, centerPy + searchRadius)
+        val step = max(1, searchRadius / 10)
+        val startX = (centerPx - searchRadius).coerceIn(0, w - 1)
+        val endX = (centerPx + searchRadius).coerceIn(startX, w - 1)
+        val startY = (centerPy - searchRadius).coerceIn(0, h - 1)
+        val endY = (centerPy + searchRadius).coerceIn(startY, h - 1)
 
-        val totalPixels = (PATCH_DIM * PATCH_DIM).toFloat()
+        var samplesChecked = 0
+        for (dy in 0 until PATCH_DIM step 3) {
+            for (dx in 0 until PATCH_DIM step 3) {
+                samplesChecked++
+            }
+        }
+        val denomSamples = max(1, samplesChecked).toFloat()
 
         for (cy in startY..endY step step) {
             for (cx in startX..endX step step) {
                 var sad = 0f
-                for (dy in 0 until PATCH_DIM step 2) {
-                    val sy = cy - HALF_PATCH + dy
-                    for (dx in 0 until PATCH_DIM step 2) {
-                        val sx = cx - HALF_PATCH + dx
-                        val c = sourceBmp.getPixel(sx, sy)
+                for (dy in 0 until PATCH_DIM step 3) {
+                    val fy = dy.toFloat() / (PATCH_DIM - 1).toFloat()
+                    val sy = ((cy - halfSpanPx + fy * (halfSpanPx * 2f)).roundToInt() - ry0).coerceIn(0, rh - 1)
+                    val rowOff = sy * rw
+                    for (dx in 0 until PATCH_DIM step 3) {
+                        val fx = dx.toFloat() / (PATCH_DIM - 1).toFloat()
+                        val sx = ((cx - halfSpanPx + fx * (halfSpanPx * 2f)).roundToInt() - rx0).coerceIn(0, rw - 1)
+                        val c = region[rowOff + sx]
                         val lum = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
                         val refLum = patchBytes[dy * PATCH_DIM + dx].toInt() and 0xFF
                         sad += abs(lum - refLum)
@@ -313,8 +382,8 @@ object MaskPatchTracker {
             }
         }
 
-        val avgDiff = minDiff / (totalPixels / 4f)
-        val confidence = (1.0f - avgDiff / 100f).coerceIn(0f, 1f)
+        val avgDiff = minDiff / denomSamples
+        val confidence = (1.0f - avgDiff / 95f).coerceIn(0f, 1f)
         return MatchCandidate(bestX, bestY, confidence)
     }
 }
