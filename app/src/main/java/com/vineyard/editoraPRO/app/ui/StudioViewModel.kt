@@ -14,6 +14,8 @@ import com.vineyard.editoraPRO.app.data.model.AppState
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
 import com.vineyard.editoraPRO.app.data.model.GeminiPart
 import com.vineyard.editoraPRO.app.data.model.MainTab
+import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
+import com.vineyard.editoraPRO.app.data.model.MaskPinMode
 import com.vineyard.editoraPRO.app.data.model.ModelPricingRule
 import com.vineyard.editoraPRO.app.data.model.PcmAudioBuffer
 import com.vineyard.editoraPRO.app.data.model.ProcessMonitorState
@@ -33,6 +35,7 @@ import com.vineyard.editoraPRO.app.domain.media.BeatDetector
 import com.vineyard.editoraPRO.app.domain.media.FrameExtractor
 import com.vineyard.editoraPRO.app.domain.media.FramePixelStats
 import com.vineyard.editoraPRO.app.domain.media.InspectionSheetBuilder
+import com.vineyard.editoraPRO.app.domain.vision.MaskPatchTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -185,6 +188,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun handleBackPress(): Boolean {
         val st = _uiState.value
+        if (st.isMaskEditActive) {
+            toggleMaskEditMode()
+            return true
+        }
         if (st.activeTab == MainTab.SETTINGS && st.settingsSubPage > 1) {
             setSettingsSubPage(st.settingsSubPage - 1)
             return true
@@ -1565,6 +1572,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val activeAudio = getActiveAudioBuffer()
                 appendLog("Building fast playable preview proxy (480px @ 15fps, audio=${activeAudio != null})...")
+                services.quickJsRunner.setActiveMaskPins(st.maskCorrectionPins)
                 val proxyFile = previewProxyRenderer.buildPreviewProxy(
                     quickJsRunner = services.quickJsRunner,
                     canvasWidth = st.canvasWidth,
@@ -1628,6 +1636,125 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelPreviewProxyBuild() {
         previewProxyJob?.cancel()
         previewProxyJob = null
+    }
+
+    // ---- Step 3: Interactive One-Tap Circle Mask Touch-Up ----
+
+    fun toggleMaskEditMode() {
+        val st = _uiState.value
+        if (!st.isRenderReady) {
+            showToast("Generate an edit first before fixing masks.")
+            return
+        }
+        if (st.isExporting || st.isBuildingPreviewProxy) {
+            showToast("Cannot edit mask while render/export is running.")
+            return
+        }
+        val targetActive = !st.isMaskEditActive
+        if (targetActive && st.isPlaying) {
+            stopPlayback()
+        }
+        _uiState.update {
+            it.copy(
+                isMaskEditActive = targetActive,
+                // Temporarily disable MP4 video overlay in edit mode so raw paused frame is interactive
+                useVideoProxyPlayer = if (targetActive) false else it.useVideoProxyPlayer
+            )
+        }
+        if (targetActive) {
+            showToast("Pinch to zoom in, then tap once to place circle.")
+            viewModelScope.launch { drawFrameAtTime(_uiState.value.currentTimeSec) }
+        }
+    }
+
+    fun setMaskPinMode(mode: MaskPinMode) {
+        _uiState.update { it.copy(maskPinMode = mode) }
+    }
+
+    fun setMaskBrushRadiusNorm(radius: Float) {
+        _uiState.update { it.copy(maskBrushRadiusNorm = radius.coerceIn(0.015f, 0.20f)) }
+    }
+
+    fun setMaskTrackingSpanFrames(span: Int) {
+        _uiState.update { it.copy(maskTrackingSpanFrames = span) }
+    }
+
+    fun addMaskCorrectionPin(normX: Float, normY: Float) {
+        val st = _uiState.value
+        if (!st.isRenderReady || st.isExporting || st.isBuildingPreviewProxy) return
+        val currentBmp = st.previewFrame ?: return
+        if (currentBmp.isRecycled) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProcessingMaskPin = true) }
+            try {
+                // 1. Detect person box at current paused frame for motion anchoring
+                val boxes = services.quickJsRunner.detectBoxes(0, st.currentTimeSec)
+                val personBox = boxes.firstOrNull { it.label == "person" }
+
+                // 2. Build pin with 24x24 template patch + reference color
+                val newPin = MaskPatchTracker.createPinFromFrame(
+                    sourceBmp = currentBmp,
+                    normX = normX,
+                    normY = normY,
+                    radiusNorm = st.maskBrushRadiusNorm,
+                    mode = st.maskPinMode,
+                    timestampSec = st.currentTimeSec,
+                    spanFrames = st.maskTrackingSpanFrames,
+                    personBox = personBox
+                )
+
+                val updatedPins = st.maskCorrectionPins + newPin
+                services.quickJsRunner.setActiveMaskPins(updatedPins)
+                // Clear 2D mask cache only (preserves heavy 1024x1024 ONNX embeddings!)
+                services.quickJsRunner.clearMasksOnly()
+                invalidateRenderedVideoCaches()
+
+                _uiState.update {
+                    it.copy(
+                        maskCorrectionPins = updatedPins,
+                        isProcessingMaskPin = false
+                    )
+                }
+
+                // 3. Instant re-render on current paused frame (~40ms!)
+                drawFrameAtTime(st.currentTimeSec)
+                val label = if (newPin.isInclude) "Added (+Include)" else "Erased (-Exclude)"
+                showToast("Circle $label! Auto-tracking active.")
+                appendLog("Mask Pin #${updatedPins.size} created at ${"%.2f".format(st.currentTimeSec)}s ($label, r=${"%.3f".format(newPin.radiusNorm)}).")
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(isProcessingMaskPin = false) }
+                appendLog("Error adding mask pin: ${err.message}")
+                showToast("Could not place mask circle: ${err.message}")
+            }
+        }
+    }
+
+    fun undoLastMaskCorrectionPin() {
+        val st = _uiState.value
+        if (st.maskCorrectionPins.isEmpty()) return
+        val updatedPins = st.maskCorrectionPins.dropLast(1)
+        services.quickJsRunner.setActiveMaskPins(updatedPins)
+        services.quickJsRunner.clearMasksOnly()
+        invalidateRenderedVideoCaches()
+        _uiState.update { it.copy(maskCorrectionPins = updatedPins) }
+        viewModelScope.launch {
+            drawFrameAtTime(st.currentTimeSec)
+        }
+        showToast("Last circle undone (${updatedPins.size} left).")
+    }
+
+    fun clearAllMaskCorrectionPins() {
+        val st = _uiState.value
+        if (st.maskCorrectionPins.isEmpty()) return
+        services.quickJsRunner.setActiveMaskPins(emptyList())
+        services.quickJsRunner.clearMasksOnly()
+        invalidateRenderedVideoCaches()
+        _uiState.update { it.copy(maskCorrectionPins = emptyList()) }
+        viewModelScope.launch {
+            drawFrameAtTime(st.currentTimeSec)
+        }
+        showToast("All mask circles cleared.")
     }
 
     fun runManualAutoFix() {
@@ -1763,6 +1890,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val activeAudio = getActiveAudioBuffer()
                 appendLog("Starting deterministic hardware MP4 export (${st.canvasWidth}x${st.canvasHeight} @ ${st.exportFps}fps, audio=${activeAudio != null})...")
+                services.quickJsRunner.setActiveMaskPins(st.maskCorrectionPins)
                 val res = services.videoExporter.exportVideo(
                     width = st.canvasWidth,
                     height = st.canvasHeight,
@@ -1999,3 +2127,4 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         services.release()
     }
 }
+
