@@ -43,6 +43,12 @@ data class TechnicalValidationResult(
     val probeCount: Int
 )
 
+data class RawMaskSourceSnapshot(
+    val timeSec: Float,
+    val bitmap: Bitmap,
+    val personBox: DetectedBox?
+)
+
 /**
  * Native JavaScript Execution Bridge powered by QuickJS (io.github.dokar3:quickjs-kt-android).
  * Hosts Canvas2D buffers, OpenGL ES 3.0 shaders, MediaPipe + EdgeSAM segmentation, and clip media frames.
@@ -76,16 +82,23 @@ class QuickJsRunner(
     private val clipSeekTimes = ConcurrentHashMap<Int, Float>()
     private val frameRingKeys = ArrayDeque<String>()
     private val frameRingLock = Any()
+    private val rawSourceLock = Any()
     private val pendingAsyncEvals = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     private val asyncEvalSeq = AtomicInteger(1)
     private val frameCutoutSeq = AtomicInteger(0)
     private val initCutoutSeq = AtomicInteger(0)
+
+    private var lastRawMaskBitmap: Bitmap? = null
+    private var lastRawMaskTimeSec: Float = -1f
 
     @Volatile
     private var isRenderingFrame: Boolean = false
 
     @Volatile
     private var decodeMaxEdge: Int = 1080
+
+    @Volatile
+    private var captureRawMaskSnapshot: Boolean = true
 
     @Volatile
     private var activeMaskPins: List<MaskCorrectionPin> = emptyList()
@@ -101,6 +114,10 @@ class QuickJsRunner(
         decodeMaxEdge = maxEdge.coerceIn(320, 1920)
     }
 
+    fun setCaptureRawMaskSnapshot(enabled: Boolean) {
+        captureRawMaskSnapshot = enabled
+    }
+
     fun setActiveMaskPins(pins: List<MaskCorrectionPin>) {
         activeMaskPins = pins.toList()
     }
@@ -111,6 +128,60 @@ class QuickJsRunner(
 
     fun clearVisionCaches() {
         smartSegmenter.clearCaches()
+    }
+
+    private fun recordRawMaskSource(bmp: Bitmap, tSec: Float) {
+        if (!captureRawMaskSnapshot || !isRenderingFrame || bmp.isRecycled || bmp.width <= 4 || bmp.height <= 4) {
+            return
+        }
+        val copy = runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
+        synchronized(rawSourceLock) {
+            val prev = lastRawMaskBitmap
+            lastRawMaskBitmap = copy
+            lastRawMaskTimeSec = tSec
+            if (prev != null && prev !== copy && !prev.isRecycled) {
+                prev.recycle()
+            }
+        }
+    }
+
+    private fun clearRawMaskSource() {
+        synchronized(rawSourceLock) {
+            val prev = lastRawMaskBitmap
+            lastRawMaskBitmap = null
+            lastRawMaskTimeSec = -1f
+            if (prev != null && !prev.isRecycled) {
+                prev.recycle()
+            }
+        }
+    }
+
+    /**
+     * Returns a safe copy of the exact raw un-silhouetted input Bitmap (plus detected person box)
+     * that was passed into segmentSam/segmentMediaPipe at [tSec]. Works generically for any script,
+     * speed-ramp, or multi-clip timeline without hardcoding clip index or timestamps.
+     */
+    suspend fun getRawMaskSourceAt(tSec: Float): RawMaskSourceSnapshot? {
+        val snapPair = synchronized(rawSourceLock) {
+            val bmp = lastRawMaskBitmap
+            if (bmp != null && !bmp.isRecycled && abs(lastRawMaskTimeSec - tSec) <= 0.06f) {
+                runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()?.let { copy ->
+                    lastRawMaskTimeSec to copy
+                }
+            } else {
+                null
+            }
+        } ?: return null
+
+        val personBox = runCatching {
+            smartSegmenter.detectBoxes(snapPair.second).firstOrNull { it.label == "person" }
+        }.getOrNull()
+
+        return RawMaskSourceSnapshot(
+            timeSec = snapPair.first,
+            bitmap = snapPair.second,
+            personBox = personBox
+        )
     }
 
     private suspend fun ensureQuickJsReady(): QuickJs = withContext(jsDispatcher) {
@@ -520,6 +591,7 @@ class QuickJsRunner(
             isRenderingFrame = false
             initCutoutSeq.set(0)
             frameCutoutSeq.set(0)
+            clearRawMaskSource()
             updateClips(clips)
             synchronized(frameRingLock) {
                 frameRingKeys.clear()
@@ -1091,6 +1163,7 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
+            recordRawMaskSource(bmp, currentRenderTSec)
             smartSegmenter.getMediaPipeMask(
                 source = bmp,
                 outW = safeW,
@@ -1117,6 +1190,7 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
+            recordRawMaskSource(bmp, currentRenderTSec)
             val mask = smartSegmenter.getMediaPipeMask(
                 source = bmp,
                 outW = safeW,
@@ -1145,6 +1219,7 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
+            recordRawMaskSource(bmp, currentRenderTSec)
             smartSegmenter.getSamMask(
                 source = bmp,
                 outW = safeW,
@@ -1173,6 +1248,7 @@ class QuickJsRunner(
         val bmp = resolved?.bitmap ?: Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
         val shouldRecycle = resolved == null || resolved.isTemporary
         return try {
+            recordRawMaskSource(bmp, currentRenderTSec)
             val mask = smartSegmenter.getSamMask(
                 source = bmp,
                 outW = safeW,
@@ -1261,6 +1337,7 @@ class QuickJsRunner(
     fun release() {
         pendingAsyncEvals.values.forEach { it.cancel() }
         pendingAsyncEvals.clear()
+        clearRawMaskSource()
         jsExecutor.execute {
             runCatching { qjs?.close() }
             qjs = null
