@@ -54,7 +54,7 @@ fun AppNavigation(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val isBackInterceptorEnabled = state.activeTab != MainTab.STUDIO || state.wizardStep > 1
+    val isBackInterceptorEnabled = state.activeTab != MainTab.STUDIO || state.wizardStep > 1 || state.isMaskEditActive
 
     BackHandler(enabled = isBackInterceptorEnabled) {
         viewModel.handleBackPress()
@@ -166,7 +166,12 @@ fun AppNavigation(
                                 onCancelExport = viewModel::cancelExport,
                                 onToggleUseProxyPlayer = viewModel::setUseVideoProxyPlayer,
                                 onExoPositionChanged = viewModel::onExoPositionChanged,
-                                onExoPlayingChanged = viewModel::onExoPlayingChanged
+                                onExoPlayingChanged = viewModel::onExoPlayingChanged,
+                                onToggleMaskEditMode = viewModel::toggleMaskEditMode,
+                                onSetMaskPinMode = viewModel::setMaskPinMode,
+                                onAddMaskPin = viewModel::addMaskCorrectionPin,
+                                onUndoMaskPin = viewModel::undoLastMaskCorrectionPin,
+                                onClearMaskPins = viewModel::clearAllMaskCorrectionPins
                             )
                             MainTab.AI_LOGIC -> AiLogicScreen(
                                 state = state,
