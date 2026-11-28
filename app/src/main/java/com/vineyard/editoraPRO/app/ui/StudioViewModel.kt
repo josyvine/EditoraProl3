@@ -87,8 +87,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var customAudioBuffer: PcmAudioBuffer? = null
     private var activeStageJob: Job? = null
     private var playbackJob: Job? = null
+    private var seekJob: Job? = null
     private var previewProxyJob: Job? = null
     private var exportJob: Job? = null
+    private var bakedPinIds: List<String> = emptyList()
 
     private fun createInitialState(): AppState {
         val provider = prefs.getProviderMode()
@@ -1000,6 +1002,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 syncCrashCheckpoint("Stage 2: Offline Validate (${canvasW}x${canvasH})", inProgress = true, forceFlush = true)
                 tracker.setStatus("Initializing QuickJS & validating frames...", 0.5f)
 
+                services.quickJsRunner.setActiveMaskPins(emptyList())
                 services.quickJsRunner.compileAndInitPipeline(
                     pipelineCode = parsed.code,
                     toolsCode = cur.toolsCode,
@@ -1033,13 +1036,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 invalidateRenderedVideoCaches()
+                bakedPinIds = emptyList()
                 val previewStart = min(durationSec * 0.5f, 2.0f)
                 _uiState.update {
                     it.copy(
                         isRenderReady = true,
                         totalDurationSec = durationSec,
                         currentTimeSec = previewStart,
-                        step2Done = true
+                        step2Done = true,
+                        isMaskEditActive = false,
+                        maskCorrectionPins = emptyList(),
+                        hasUnbakedMaskEdits = false
                     )
                 }
                 drawFrameAtTime(previewStart)
@@ -1255,6 +1262,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 syncCrashCheckpoint("Stage 2: Compile & Validate (${canvasW}x${canvasH})", inProgress = true, forceFlush = true)
+                services.quickJsRunner.setActiveMaskPins(emptyList())
 
                 val validated = services.quickJsRunner.compileAndValidateTechnical(
                     initialCode = parsedRes.code,
@@ -1363,6 +1371,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 invalidateRenderedVideoCaches()
+                bakedPinIds = emptyList()
                 val previewStart = min(durationSec * 0.5f, 2.0f)
                 _uiState.update {
                     it.copy(
@@ -1370,7 +1379,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         pipelineCodeText = activeCode,
                         totalDurationSec = durationSec,
                         currentTimeSec = previewStart,
-                        step2Done = true
+                        step2Done = true,
+                        isMaskEditActive = false,
+                        maskCorrectionPins = emptyList(),
+                        hasUnbakedMaskEdits = false
                     )
                 }
                 syncCrashCheckpoint("Stage 2: Initial Preview Render", inProgress = true, forceFlush = true)
@@ -1454,7 +1466,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!st.isRenderReady) return
         val clamped = timeSec.coerceIn(0f, st.totalDurationSec)
         val playableMp4 = activePlayableVideoFile(st)
-        if (playableMp4 != null) {
+
+        // Use instant ExoPlayer seek when Smooth MP4 is active and NOT inside Mask Touch-Up mode
+        if (playableMp4 != null && !st.isMaskEditActive) {
             if (st.isPlaying) _uiState.update { it.copy(isPlaying = false) }
             _uiState.update { it.copy(currentTimeSec = clamped) }
             return
@@ -1466,7 +1480,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (st.isPlaying) stopPlayback()
         _uiState.update { it.copy(currentTimeSec = clamped) }
-        viewModelScope.launch { drawFrameAtTime(clamped) }
+
+        // Debounce & cancel prior queued seekTo renders so pausing/scrubbing never piles up slow frames
+        seekJob?.cancel()
+        seekJob = viewModelScope.launch {
+            delay(75L)
+            drawFrameAtTime(clamped)
+        }
     }
 
     fun togglePlayPause() {
@@ -1474,7 +1494,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!st.isRenderReady) return
 
         val playableMp4 = activePlayableVideoFile(st)
-        if (playableMp4 != null) {
+        if (playableMp4 != null && !st.isMaskEditActive) {
             if (st.isPlaying) {
                 _uiState.update { it.copy(isPlaying = false) }
             } else {
@@ -1494,6 +1514,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        seekJob?.cancel()
+        seekJob = null
         val startT = if (st.currentTimeSec >= st.totalDurationSec - 0.05f) 0f else st.currentTimeSec
         _uiState.update { it.copy(isPlaying = true, currentTimeSec = startT) }
         val activeBuf = getActiveAudioBuffer()
@@ -1526,6 +1548,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun stopPlayback() {
         playbackJob?.cancel()
         playbackJob = null
+        seekJob?.cancel()
+        seekJob = null
         audioPlayer.stop()
         _uiState.update { it.copy(isPlaying = false) }
     }
@@ -1535,6 +1559,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (!st.isRenderReady || st.isExporting || st.isBuildingPreviewProxy) return
         drawMutex.withLock {
             runCatching {
+                services.quickJsRunner.setCaptureRawMaskSnapshot(true)
                 val raw = services.quickJsRunner.renderFrame(st.canvasWidth, st.canvasHeight, t, st.totalDurationSec)
                 val copy = raw.copy(Bitmap.Config.ARGB_8888, false)
                 _uiState.update { cur ->
@@ -1558,6 +1583,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         stopPlayback()
         previewProxyJob?.cancel()
 
+        val pinsSnapshot = st.maskCorrectionPins
         previewProxyJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -1571,8 +1597,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             syncCrashCheckpoint("Stage 3: Fast Preview Proxy", inProgress = true, forceFlush = true)
             try {
                 val activeAudio = getActiveAudioBuffer()
-                appendLog("Building fast playable preview proxy (480px @ 15fps, audio=${activeAudio != null})...")
-                services.quickJsRunner.setActiveMaskPins(st.maskCorrectionPins)
+                appendLog("Building fast playable preview proxy (480px @ 15fps, audio=${activeAudio != null}, pins=${pinsSnapshot.size})...")
+                services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
+                services.quickJsRunner.setCaptureRawMaskSnapshot(false)
                 val proxyFile = previewProxyRenderer.buildPreviewProxy(
                     quickJsRunner = services.quickJsRunner,
                     canvasWidth = st.canvasWidth,
@@ -1591,6 +1618,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 )
+                bakedPinIds = pinsSnapshot.map { it.id }
                 _uiState.update {
                     it.copy(
                         isBuildingPreviewProxy = false,
@@ -1598,6 +1626,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         previewProxyStatusText = "Smooth preview proxy ready!",
                         previewProxyFile = proxyFile,
                         useVideoProxyPlayer = true,
+                        hasUnbakedMaskEdits = false,
                         currentTimeSec = 0f,
                         exportFrameText = "",
                         exportEtaText = ""
@@ -1628,6 +1657,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 appendLog("Preview proxy error: ${err.message}")
                 showToast("Preview cache failed: ${err.message}")
             } finally {
+                services.quickJsRunner.setCaptureRawMaskSnapshot(true)
                 syncCrashCheckpoint("Idle", inProgress = false, forceFlush = true)
             }
         }
@@ -1654,13 +1684,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (targetActive && st.isPlaying) {
             stopPlayback()
         }
-        _uiState.update {
-            it.copy(
-                isMaskEditActive = targetActive,
-                // Temporarily disable MP4 video overlay in edit mode so raw paused frame is interactive
-                useVideoProxyPlayer = if (targetActive) false else it.useVideoProxyPlayer
-            )
-        }
+        // Note: Do NOT overwrite useVideoProxyPlayer here — Step3ExportPane hides ExoVideoPreview
+        // automatically while isMaskEditActive == true, and restores Smooth MP4 right back on Done!
+        _uiState.update { it.copy(isMaskEditActive = targetActive) }
+
         if (targetActive) {
             showToast("Pinch to zoom in, then tap once to place circle.")
             viewModelScope.launch { drawFrameAtTime(_uiState.value.currentTimeSec) }
@@ -1681,20 +1708,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addMaskCorrectionPin(normX: Float, normY: Float) {
         val st = _uiState.value
-        if (!st.isRenderReady || st.isExporting || st.isBuildingPreviewProxy) return
-        val currentBmp = st.previewFrame ?: return
-        if (currentBmp.isRecycled) return
+        if (!st.isRenderReady || st.isExporting || st.isBuildingPreviewProxy || st.isProcessingMaskPin) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessingMaskPin = true) }
+            var rawSnapBitmapToRecycle: Bitmap? = null
             try {
-                // 1. Detect person box at current paused frame for motion anchoring
-                val boxes = services.quickJsRunner.detectBoxes(0, st.currentTimeSec)
-                val personBox = boxes.firstOrNull { it.label == "person" }
+                // 1. Fetch exact raw un-silhouetted segmentation input frame & person box for currentTimeSec
+                var snap = services.quickJsRunner.getRawMaskSourceAt(st.currentTimeSec)
+                if (snap == null) {
+                    drawFrameAtTime(st.currentTimeSec)
+                    snap = services.quickJsRunner.getRawMaskSourceAt(st.currentTimeSec)
+                }
 
-                // 2. Build pin with 24x24 template patch + reference color
+                val sampleBmp = snap?.bitmap?.also { rawSnapBitmapToRecycle = it }
+                    ?: _uiState.value.previewFrame
+                if (sampleBmp == null || sampleBmp.isRecycled) {
+                    _uiState.update { it.copy(isProcessingMaskPin = false) }
+                    return@launch
+                }
+
+                val personBox = snap?.personBox ?: run {
+                    services.quickJsRunner.detectBoxes(0, st.currentTimeSec).firstOrNull { it.label == "person" }
+                }
+
+                // 2. Build pin with true raw RGB color sample & resolution-independent 24x24 patch
                 val newPin = MaskPatchTracker.createPinFromFrame(
-                    sourceBmp = currentBmp,
+                    sourceBmp = sampleBmp,
                     normX = normX,
                     normY = normY,
                     radiusNorm = st.maskBrushRadiusNorm,
@@ -1704,28 +1744,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     personBox = personBox
                 )
 
-                val updatedPins = st.maskCorrectionPins + newPin
+                val updatedPins = _uiState.value.maskCorrectionPins + newPin
                 services.quickJsRunner.setActiveMaskPins(updatedPins)
                 // Clear 2D mask cache only (preserves heavy 1024x1024 ONNX embeddings!)
+                // Keep existing previewProxyFile / exportedVideoFile intact until final Build/Export bake!
                 services.quickJsRunner.clearMasksOnly()
-                invalidateRenderedVideoCaches()
 
                 _uiState.update {
                     it.copy(
                         maskCorrectionPins = updatedPins,
-                        isProcessingMaskPin = false
+                        isProcessingMaskPin = false,
+                        hasUnbakedMaskEdits = updatedPins.map { p -> p.id } != bakedPinIds
                     )
                 }
 
-                // 3. Instant re-render on current paused frame (~40ms!)
+                // 3. Instant re-render of ONLY current paused frame (~40ms!)
                 drawFrameAtTime(st.currentTimeSec)
                 val label = if (newPin.isInclude) "Added (+Include)" else "Erased (-Exclude)"
-                showToast("Circle $label! Auto-tracking active.")
+                showToast("Circle $label! Scrub to mark more, or Bake/Export at the end.")
                 appendLog("Mask Pin #${updatedPins.size} created at ${"%.2f".format(st.currentTimeSec)}s ($label, r=${"%.3f".format(newPin.radiusNorm)}).")
             } catch (err: Throwable) {
                 _uiState.update { it.copy(isProcessingMaskPin = false) }
                 appendLog("Error adding mask pin: ${err.message}")
                 showToast("Could not place mask circle: ${err.message}")
+            } finally {
+                rawSnapBitmapToRecycle?.let { if (!it.isRecycled) it.recycle() }
             }
         }
     }
@@ -1736,8 +1779,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val updatedPins = st.maskCorrectionPins.dropLast(1)
         services.quickJsRunner.setActiveMaskPins(updatedPins)
         services.quickJsRunner.clearMasksOnly()
-        invalidateRenderedVideoCaches()
-        _uiState.update { it.copy(maskCorrectionPins = updatedPins) }
+        _uiState.update {
+            it.copy(
+                maskCorrectionPins = updatedPins,
+                hasUnbakedMaskEdits = updatedPins.map { p -> p.id } != bakedPinIds
+            )
+        }
         viewModelScope.launch {
             drawFrameAtTime(st.currentTimeSec)
         }
@@ -1749,8 +1796,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (st.maskCorrectionPins.isEmpty()) return
         services.quickJsRunner.setActiveMaskPins(emptyList())
         services.quickJsRunner.clearMasksOnly()
-        invalidateRenderedVideoCaches()
-        _uiState.update { it.copy(maskCorrectionPins = emptyList()) }
+        _uiState.update {
+            it.copy(
+                maskCorrectionPins = emptyList(),
+                hasUnbakedMaskEdits = bakedPinIds.isNotEmpty()
+            )
+        }
         viewModelScope.launch {
             drawFrameAtTime(st.currentTimeSec)
         }
@@ -1840,7 +1891,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
                 if (outcome.changed) {
                     invalidateRenderedVideoCaches()
-                    _uiState.update { it.copy(qaFeedbackInput = "") }
+                    bakedPinIds = emptyList()
+                    services.quickJsRunner.setActiveMaskPins(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            qaFeedbackInput = "",
+                            maskCorrectionPins = emptyList(),
+                            hasUnbakedMaskEdits = false
+                        )
+                    }
                 }
                 val safeT = min(max(0.05f, outcome.finalDurationSec - 0.05f), max(0.5f, cur.currentTimeSec))
                 drawFrameAtTime(safeT)
@@ -1873,6 +1932,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         cancelPreviewProxyBuild()
         exportJob?.cancel()
 
+        val pinsSnapshot = st.maskCorrectionPins
         val expectedTotalFrames = ceil(st.totalDurationSec * st.exportFps.coerceIn(10, 60)).toInt().coerceAtLeast(1)
         exportJob = viewModelScope.launch {
             _uiState.update {
@@ -1889,8 +1949,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             syncCrashCheckpoint("Stage 3: Hardware MP4 Export", inProgress = true, forceFlush = true)
             try {
                 val activeAudio = getActiveAudioBuffer()
-                appendLog("Starting deterministic hardware MP4 export (${st.canvasWidth}x${st.canvasHeight} @ ${st.exportFps}fps, audio=${activeAudio != null})...")
-                services.quickJsRunner.setActiveMaskPins(st.maskCorrectionPins)
+                appendLog("Starting deterministic hardware MP4 export (${st.canvasWidth}x${st.canvasHeight} @ ${st.exportFps}fps, audio=${activeAudio != null}, pins=${pinsSnapshot.size})...")
+                services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
+                services.quickJsRunner.setCaptureRawMaskSnapshot(false)
                 val res = services.videoExporter.exportVideo(
                     width = st.canvasWidth,
                     height = st.canvasHeight,
@@ -1914,6 +1975,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 )
+                bakedPinIds = pinsSnapshot.map { it.id }
                 _uiState.update {
                     it.copy(
                         isExporting = false,
@@ -1922,6 +1984,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         exportedVideoUri = res.shareUri,
                         cachedRenderedMp4File = res.file,
                         useVideoProxyPlayer = true,
+                        hasUnbakedMaskEdits = false,
                         currentTimeSec = 0f,
                         exportFrameText = "Complete ($expectedTotalFrames / $expectedTotalFrames)",
                         exportEtaText = "0s left",
@@ -1953,6 +2016,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 appendLog("Export error: ${err.message}")
                 showToast("Export failed: ${err.message}")
             } finally {
+                services.quickJsRunner.setCaptureRawMaskSnapshot(true)
                 syncCrashCheckpoint("Idle", inProgress = false, forceFlush = true)
             }
         }
@@ -2120,6 +2184,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         activeStageJob?.cancel()
+        seekJob?.cancel()
         previewProxyJob?.cancel()
         exportJob?.cancel()
         stopPlayback()
